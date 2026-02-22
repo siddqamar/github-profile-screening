@@ -1,0 +1,16 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.env
+.DS_Store
+test_fix.py
+
+# Ignore all markdown files
+*.md
+# But do not ignore README.md
+!README.md
+
+# Ignore the git review folder
+Git review/
