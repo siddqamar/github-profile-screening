@@ -97,9 +97,34 @@ Once the application is running:
 3.  Use **Stop** / **Resume** on large lists (Stop applies between batches), **Retry failed** for errors only, and download a **partial CSV** anytime.
 4.  Filter and sort results as needed. Missing fields show as `N/A`.
 
+## Development
+
+Quality tooling is intentionally light for this project: unit tests for pure logic, Ruff for lint/format, and GitHub Actions CI.
+
+```bash
+# Install runtime + dev dependencies
+pip install -r requirements-dev.txt
+
+# Lint
+ruff check .
+ruff format --check .
+
+# Tests (no network; GitHub client is mocked)
+pytest -q
+```
+
+What is covered:
+
+- Username / URL parsing (`src/username_parse.py`)
+- Parallel batch config and ETA helpers (`src/batching.py`)
+- Scoring and repo analysis (`src/github_client.py`)
+- Profile fetch happy path / not found (mocked client)
+
+CI runs Ruff + pytest on Python 3.10–3.12 for pushes and PRs to `main` only.
+
 ## Contributing
 
-Contributions are welcome! If you have any ideas, suggestions, or bug reports, please open an issue or submit a pull request.
+Contributions are welcome! If you have any ideas, suggestions, or bug reports, please open an issue or submit a pull request. Please run `ruff check .` and `pytest` before opening a PR.
 
 ## License
 

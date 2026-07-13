@@ -1,20 +1,25 @@
 """Streamlit application for GitHub Profile Reviewer."""
 
-import math
 import os
-import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 import pandas as pd
 import streamlit as st
-
+from src.batching import (
+    batch_config,
+    estimate_eta_seconds,
+    format_batch_label,
+    format_duration,
+)
+from src.display import display_value
 from src.github_client import (
     GitHubAPIClient,
     calculate_profile_score,
     fetch_user_profile,
 )
+from src.username_parse import parse_usernames
 
 st.set_page_config(
     page_title="GitHub Profile Reviewer",
@@ -22,30 +27,6 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
-
-# GitHub username rules: 1–39 chars, alphanumeric or hyphens, no leading/trailing hyphen
-_GITHUB_USERNAME_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38}$")
-
-# Matches github.com profile URLs (with or without protocol / www)
-_GITHUB_URL_RE = re.compile(
-    r"(?:https?://)?(?:www\.)?github\.com/([a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38})",
-    re.IGNORECASE,
-)
-
-# Reserved first path segments that are not user profiles
-_GITHUB_NON_USER_PATHS = frozenset({
-    "about", "account", "blog", "collections", "contact", "customer-stories",
-    "enterprise", "events", "explore", "features", "gist", "issues", "join",
-    "login", "logout", "marketplace", "new", "notifications", "organizations",
-    "orgs", "pricing", "pulls", "search", "security", "settings", "site",
-    "sponsors", "stars", "topics", "trending", "users", "watchings",
-})
-
-# Parallel batch sizes: UI refreshes after each batch (Stop applies between batches).
-_BATCH_SIZE_AUTH = 10
-_BATCH_SIZE_UNAUTH = 5
-_MAX_WORKERS_AUTH = 10
-_MAX_WORKERS_UNAUTH = 5
 
 
 def init_session_state() -> None:
@@ -73,88 +54,6 @@ def get_token_from_env_or_input() -> str | None:
     env_token = os.environ.get("GITHUB_TOKEN")
     input_token = st.session_state.get("github_token", "")
     return input_token if input_token else env_token
-
-
-def extract_username(raw: str) -> str | None:
-    """Extract a GitHub username from free-form input.
-
-    Accepts:
-      - bare handles: torvalds
-      - @handles: @torvalds
-      - full or partial profile URLs:
-          https://github.com/torvalds
-          http://github.com/torvalds/
-          github.com/torvalds
-          www.github.com/torvalds/repo
-          https://github.com/torvalds?tab=repositories
-
-    Returns:
-        Cleaned username, or None if nothing usable could be extracted.
-    """
-    value = raw.strip()
-    if not value:
-        return None
-
-    url_match = _GITHUB_URL_RE.search(value)
-    if url_match:
-        candidate = url_match.group(1)
-        if candidate.lower() in _GITHUB_NON_USER_PATHS:
-            return None
-        return candidate
-
-    value = value.strip("<>\"'()[]{}.,;")
-
-    if value.startswith("@"):
-        value = value[1:]
-
-    value = value.split("/")[0].split("?")[0].split("#")[0].strip()
-
-    if not value or not _GITHUB_USERNAME_RE.match(value):
-        return None
-
-    return value
-
-
-def parse_usernames(input_text: str) -> list[str]:
-    """Parse usernames from input text.
-
-    Accepts handles with or without @, and GitHub profile URLs.
-    Entries that cannot be parsed are skipped.
-
-    Args:
-        input_text: Text containing usernames (one per line or comma-separated).
-
-    Returns:
-        List of cleaned usernames (deduplicated, order preserved).
-    """
-    usernames: list[str] = []
-    for line in input_text.replace(",", "\n").split("\n"):
-        username = extract_username(line)
-        if username:
-            usernames.append(username)
-    return list(dict.fromkeys(usernames))
-
-
-def _display_value(value: Any, default: str = "N/A") -> Any:
-    """Return value if meaningful, otherwise a placeholder like N/A."""
-    if value is None:
-        return default
-    if isinstance(value, str) and not value.strip():
-        return default
-    if isinstance(value, (list, tuple, set, dict)) and not value:
-        return default
-    return value
-
-
-def batch_config(token: str | None) -> tuple[int, int]:
-    """Return (batch_size, max_workers) based on auth.
-
-    Authenticated runs can fan out more; unauthenticated stays smaller so
-    the 60 req/hour limit is not burned in one wave.
-    """
-    if token:
-        return _BATCH_SIZE_AUTH, _MAX_WORKERS_AUTH
-    return _BATCH_SIZE_UNAUTH, _MAX_WORKERS_UNAUTH
 
 
 def start_job(usernames: list[str], *, replace_profiles: bool = True) -> None:
@@ -214,15 +113,11 @@ def clear_job() -> None:
 def retry_failed_job() -> None:
     """Drop failed rows and re-queue those usernames (``on_click`` callback)."""
     failed = [
-        p["username"]
-        for p in st.session_state.profiles
-        if p.get("error") and p.get("username")
+        p["username"] for p in st.session_state.profiles if p.get("error") and p.get("username")
     ]
     if not failed:
         return
-    st.session_state.profiles = [
-        p for p in st.session_state.profiles if not p.get("error")
-    ]
+    st.session_state.profiles = [p for p in st.session_state.profiles if not p.get("error")]
     start_job(failed, replace_profiles=False)
 
 
@@ -246,18 +141,6 @@ def _fetch_profile_worker(token: str | None, username: str) -> dict[str, Any]:
     return fetch_one_profile(client, username)
 
 
-def _format_batch_label(usernames: list[str]) -> str:
-    """Short label for the batch currently in flight."""
-    if not usernames:
-        return ""
-    if len(usernames) == 1:
-        return f"@{usernames[0]}"
-    preview = ", ".join(f"@{u}" for u in usernames[:3])
-    if len(usernames) > 3:
-        preview += f", +{len(usernames) - 3} more"
-    return f"{len(usernames)} in parallel ({preview})"
-
-
 def process_job_batch(token: str | None) -> None:
     """Fetch one parallel batch from the queue, then return.
 
@@ -276,7 +159,7 @@ def process_job_batch(token: str | None) -> None:
     batch_size, max_workers = batch_config(token)
     batch: list[str] = st.session_state.job_queue[:batch_size]
     st.session_state.job_queue = st.session_state.job_queue[batch_size:]
-    st.session_state.job_current = _format_batch_label(batch)
+    st.session_state.job_current = format_batch_label(batch)
 
     started = time.perf_counter()
     results_by_user: dict[str, dict[str, Any]] = {}
@@ -284,8 +167,7 @@ def process_job_batch(token: str | None) -> None:
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         future_map = {
-            executor.submit(_fetch_profile_worker, token, username): username
-            for username in batch
+            executor.submit(_fetch_profile_worker, token, username): username for username in batch
         }
         for future in as_completed(future_map):
             username = future_map[future]
@@ -327,30 +209,6 @@ def job_counts() -> dict[str, int]:
     }
 
 
-def estimate_eta_seconds() -> float | None:
-    """Estimate remaining seconds from average parallel-batch wall time."""
-    batch_times: list[tuple[float, int]] = st.session_state.job_batch_durations
-    remaining = len(st.session_state.job_queue)
-    if not batch_times or remaining <= 0:
-        return None
-    avg_wall = sum(wall for wall, _ in batch_times) / len(batch_times)
-    avg_size = sum(size for _, size in batch_times) / len(batch_times)
-    remaining_batches = math.ceil(remaining / max(avg_size, 1))
-    return avg_wall * remaining_batches
-
-
-def format_duration(seconds: float) -> str:
-    """Human-readable duration for ETA display."""
-    seconds = max(0, int(round(seconds)))
-    if seconds < 60:
-        return f"~{seconds}s"
-    minutes, secs = divmod(seconds, 60)
-    if minutes < 60:
-        return f"~{minutes}m {secs}s"
-    hours, minutes = divmod(minutes, 60)
-    return f"~{hours}h {minutes}m"
-
-
 def convert_to_dataframe(profiles: list[dict]) -> pd.DataFrame:
     """Convert profile data to a pandas DataFrame for display.
 
@@ -370,20 +228,20 @@ def convert_to_dataframe(profiles: list[dict]) -> pd.DataFrame:
         languages = profile.get("languages") or []
         languages_str = ", ".join(languages[:5]) if languages else ""
         row = {
-            "Username": _display_value(profile.get("username")),
-            "Name": _display_value(profile.get("name")),
-            "Bio": _display_value(bio_display),
-            "Company": _display_value(profile.get("company")),
-            "Location": _display_value(profile.get("location")),
+            "Username": display_value(profile.get("username")),
+            "Name": display_value(profile.get("name")),
+            "Bio": display_value(bio_display),
+            "Company": display_value(profile.get("company")),
+            "Location": display_value(profile.get("location")),
             "Public Repos": profile.get("public_repos") or 0,
             "Followers": profile.get("followers") or 0,
             "Total Stars": profile.get("total_stars") or 0,
             "Total Forks": profile.get("total_forks") or 0,
             "Score": profile.get("score") or 0,
-            "Languages": _display_value(languages_str),
+            "Languages": display_value(languages_str),
             "Has Repos": profile.get("has_repos") or False,
             "Error": profile.get("error") or "",
-            "Profile URL": _display_value(profile.get("profile_url")),
+            "Profile URL": display_value(profile.get("profile_url")),
         }
         rows.append(row)
     return pd.DataFrame(rows)
@@ -409,7 +267,10 @@ def render_job_status() -> None:
     counts = job_counts()
     total = max(counts["total"], 1)
     fraction = min(counts["done"] / total, 1.0)
-    eta = estimate_eta_seconds()
+    eta = estimate_eta_seconds(
+        st.session_state.job_batch_durations,
+        len(st.session_state.job_queue),
+    )
     eta_text = format_duration(eta) if eta is not None else "calculating…"
     current = st.session_state.job_current
 
@@ -506,9 +367,7 @@ def render_results(profiles: list[dict], *, partial: bool = False) -> None:
         filtered_profiles = valid_profiles[valid_profiles["Score"] >= score_filter]
         if selected_languages:
             filtered_profiles = filter_by_language(filtered_profiles, selected_languages)
-        filtered_profiles = filtered_profiles.sort_values(
-            by=sort_column, ascending=sort_ascending
-        )
+        filtered_profiles = filtered_profiles.sort_values(by=sort_column, ascending=sort_ascending)
 
         st.markdown(
             f"**Showing {len(filtered_profiles)} of {len(valid_profiles)} successful profiles**"
@@ -517,7 +376,15 @@ def render_results(profiles: list[dict], *, partial: bool = False) -> None:
 
         st.dataframe(
             filtered_profiles[
-                ["Username", "Name", "Score", "Followers", "Total Stars", "Languages", "Profile URL"]
+                [
+                    "Username",
+                    "Name",
+                    "Score",
+                    "Followers",
+                    "Total Stars",
+                    "Languages",
+                    "Profile URL",
+                ]
             ],
             use_container_width=True,
             hide_index=True,
@@ -568,9 +435,7 @@ def main() -> None:
         pending = st.session_state.job_queue
         n = min(len(pending), batch_size) if pending else 0
         spinner_label = (
-            f"Fetching {n} profile{'s' if n != 1 else ''} in parallel…"
-            if n
-            else "Processing…"
+            f"Fetching {n} profile{'s' if n != 1 else ''} in parallel…" if n else "Processing…"
         )
         with st.spinner(spinner_label):
             process_job_batch(token)
@@ -624,12 +489,7 @@ def main() -> None:
     usernames_input = st.text_area(
         "Enter handles or profile URLs (one per line or comma-separated)",
         height=150,
-        placeholder=(
-            "torvalds\n"
-            "@microsoft\n"
-            "https://github.com/google\n"
-            "github.com/facebook"
-        ),
+        placeholder=("torvalds\n@microsoft\nhttps://github.com/google\ngithub.com/facebook"),
         key="usernames_input",
         help=(
             "Accepts bare handles (torvalds), @handles (@torvalds), "
@@ -642,9 +502,7 @@ def main() -> None:
     is_paused = st.session_state.job_paused and bool(st.session_state.job_queue)
     has_results = bool(st.session_state.profiles)
     failed_usernames = [
-        p["username"]
-        for p in st.session_state.profiles
-        if p.get("error") and p.get("username")
+        p["username"] for p in st.session_state.profiles if p.get("error") and p.get("username")
     ]
 
     cols = st.columns(5)
