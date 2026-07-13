@@ -93,9 +93,9 @@ Once the application is running:
     - with @: `@torvalds`
     - full URL: `https://github.com/torvalds`
     - short URL: `github.com/torvalds`
-2.  Click "Analyze Profiles".
-3.  Filter and sort the results as needed. Missing fields show as `N/A`.
-4.  Download the results as a CSV file for further analysis.
+2.  Click **Analyze Profiles**. Profiles are processed one-by-one; the table and progress update as each finishes.
+3.  Use **Stop** / **Resume** on large lists, **Retry failed** for errors only, and download a **partial CSV** anytime.
+4.  Filter and sort results as needed. Missing fields show as `N/A`.
 
 ## Contributing
 

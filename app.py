@@ -1,8 +1,8 @@
 """Streamlit application for GitHub Profile Reviewer."""
 
+import os
 import re
 import time
-from io import StringIO
 from typing import Any
 
 import pandas as pd
@@ -39,19 +39,29 @@ _GITHUB_NON_USER_PATHS = frozenset({
     "sponsors", "stars", "topics", "trending", "users", "watchings",
 })
 
+# Profiles processed between Streamlit reruns. 1 = most responsive stop/resume UX.
+_BATCH_SIZE = 1
+
 
 def init_session_state() -> None:
-    """Initialize Streamlit session state variables."""
-    if "profiles" not in st.session_state:
-        st.session_state.profiles = []
-    if "analysis_done" not in st.session_state:
-        st.session_state.analysis_done = False
+    """Initialize Streamlit session state for progressive analysis jobs."""
+    defaults: dict[str, Any] = {
+        "profiles": [],
+        "job_queue": [],
+        "job_total": 0,
+        "job_running": False,
+        "job_paused": False,
+        "job_current": None,
+        "job_durations": [],  # seconds per completed profile (for ETA)
+        "analysis_done": False,
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
 
 
 def get_token_from_env_or_input() -> str | None:
     """Get GitHub token from environment or sidebar input."""
-    import os
-
     env_token = os.environ.get("GITHUB_TOKEN")
     input_token = st.session_state.get("github_token", "")
     return input_token if input_token else env_token
@@ -77,7 +87,6 @@ def extract_username(raw: str) -> str | None:
     if not value:
         return None
 
-    # URL form: extract the first path segment after github.com
     url_match = _GITHUB_URL_RE.search(value)
     if url_match:
         candidate = url_match.group(1)
@@ -85,14 +94,11 @@ def extract_username(raw: str) -> str | None:
             return None
         return candidate
 
-    # Strip wrapping punctuation that often appears when pasting from chats
     value = value.strip("<>\"'()[]{}.,;")
 
-    # @handle
     if value.startswith("@"):
         value = value[1:]
 
-    # Drop trailing path/query junk if someone pasted a partial URL-ish string
     value = value.split("/")[0].split("?")[0].split("#")[0].strip()
 
     if not value or not _GITHUB_USERNAME_RE.match(value):
@@ -132,36 +138,160 @@ def _display_value(value: Any, default: str = "N/A") -> Any:
     return value
 
 
-def analyze_profiles(usernames: list[str], token: str | None) -> list[dict[str, Any]]:
-    """Analyze multiple GitHub profiles.
+def start_job(usernames: list[str], *, replace_profiles: bool = True) -> None:
+    """Start (or re-queue) a progressive analysis job.
 
     Args:
-        usernames: List of GitHub usernames to analyze.
-        token: GitHub API token.
-
-    Returns:
-        List of profile data dictionaries with scores.
+        usernames: Usernames still to process.
+        replace_profiles: If True, clear prior results. If False, keep them
+            (used for resume / retry-failed).
     """
+    if replace_profiles:
+        st.session_state.profiles = []
+        st.session_state.job_durations = []
+        st.session_state.job_total = len(usernames)
+    else:
+        # Append remaining work; total = already done + new queue
+        st.session_state.job_total = len(st.session_state.profiles) + len(usernames)
+
+    st.session_state.job_queue = list(usernames)
+    st.session_state.job_running = True
+    st.session_state.job_paused = False
+    st.session_state.job_current = None
+    st.session_state.analysis_done = False
+
+
+def stop_job() -> None:
+    """Pause the job; keep completed profiles and remaining queue.
+
+    Safe as a Streamlit ``on_click`` callback so pause applies before the
+    next profile is fetched on the following run.
+    """
+    st.session_state.job_running = False
+    st.session_state.job_paused = True
+    st.session_state.job_current = None
+
+
+def resume_job() -> None:
+    """Continue a paused job (``on_click`` callback)."""
+    if st.session_state.job_queue:
+        st.session_state.job_running = True
+        st.session_state.job_paused = False
+
+
+def clear_job() -> None:
+    """Reset all job state and results (``on_click`` callback)."""
+    st.session_state.profiles = []
+    st.session_state.job_queue = []
+    st.session_state.job_total = 0
+    st.session_state.job_running = False
+    st.session_state.job_paused = False
+    st.session_state.job_current = None
+    st.session_state.job_durations = []
+    st.session_state.analysis_done = False
+    st.session_state.pop("job_error", None)
+
+
+def retry_failed_job() -> None:
+    """Drop failed rows and re-queue those usernames (``on_click`` callback)."""
+    failed = [
+        p["username"]
+        for p in st.session_state.profiles
+        if p.get("error") and p.get("username")
+    ]
+    if not failed:
+        return
+    st.session_state.profiles = [
+        p for p in st.session_state.profiles if not p.get("error")
+    ]
+    start_job(failed, replace_profiles=False)
+
+
+def fetch_one_profile(client: GitHubAPIClient, username: str) -> dict[str, Any]:
+    """Fetch and score a single profile; never raises to the caller.
+
+    Returns a profile dict, with an ``error`` key on failure.
+    """
+    try:
+        profile = fetch_user_profile(client, username)
+        if not profile.get("error"):
+            profile["score"] = calculate_profile_score(profile)
+        return profile
+    except Exception as e:  # noqa: BLE001 — surface any API/network failure as row error
+        return {"username": username, "error": str(e)}
+
+
+def process_job_batch(token: str | None) -> None:
+    """Process up to ``_BATCH_SIZE`` profiles from the queue, then return.
+
+    Streamlit reruns the script after each batch so the UI can show live
+    results and respond to Stop. Partial results stay in session_state.
+    """
+    if not st.session_state.job_running or st.session_state.job_paused:
+        return
+    if not st.session_state.job_queue:
+        st.session_state.job_running = False
+        st.session_state.job_current = None
+        st.session_state.analysis_done = True
+        return
+
     client = GitHubAPIClient(token)
-    results = []
-    progress_bar = st.progress(0)
-    status_text = st.empty()
+    batch = st.session_state.job_queue[:_BATCH_SIZE]
+    st.session_state.job_queue = st.session_state.job_queue[_BATCH_SIZE:]
 
-    for i, username in enumerate(usernames):
-        status_text.text(f"Analyzing {username}...")
-        try:
-            profile = fetch_user_profile(client, username)
-            if not profile.get("error"):
-                profile["score"] = calculate_profile_score(profile)
-            results.append(profile)
-        except Exception as e:
-            results.append({"username": username, "error": str(e)})
-        progress_bar.progress((i + 1) / len(usernames))
-        time.sleep(0.5)
+    for username in batch:
+        st.session_state.job_current = username
+        started = time.perf_counter()
+        profile = fetch_one_profile(client, username)
+        elapsed = time.perf_counter() - started
+        st.session_state.job_durations.append(elapsed)
+        st.session_state.profiles = [*st.session_state.profiles, profile]
 
-    progress_bar.empty()
-    status_text.empty()
-    return results
+    st.session_state.job_current = None
+
+    if not st.session_state.job_queue:
+        st.session_state.job_running = False
+        st.session_state.job_paused = False
+        st.session_state.analysis_done = True
+    # Caller will st.rerun() while work remains
+
+
+def job_counts() -> dict[str, int]:
+    """Return done / failed / remaining / total counters for the active job."""
+    profiles: list[dict] = st.session_state.profiles
+    done = len(profiles)
+    failed = sum(1 for p in profiles if p.get("error"))
+    remaining = len(st.session_state.job_queue)
+    total = st.session_state.job_total or (done + remaining)
+    return {
+        "done": done,
+        "failed": failed,
+        "succeeded": done - failed,
+        "remaining": remaining,
+        "total": total,
+    }
+
+
+def estimate_eta_seconds() -> float | None:
+    """Estimate remaining seconds from average per-profile duration."""
+    durations: list[float] = st.session_state.job_durations
+    remaining = len(st.session_state.job_queue)
+    if not durations or remaining <= 0:
+        return None
+    avg = sum(durations) / len(durations)
+    return avg * remaining
+
+
+def format_duration(seconds: float) -> str:
+    """Human-readable duration for ETA display."""
+    seconds = max(0, int(round(seconds)))
+    if seconds < 60:
+        return f"~{seconds}s"
+    minutes, secs = divmod(seconds, 60)
+    if minutes < 60:
+        return f"~{minutes}m {secs}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"~{hours}h {minutes}m"
 
 
 def convert_to_dataframe(profiles: list[dict]) -> pd.DataFrame:
@@ -203,27 +333,12 @@ def convert_to_dataframe(profiles: list[dict]) -> pd.DataFrame:
 
 
 def convert_to_csv(df: pd.DataFrame) -> str:
-    """Convert DataFrame to CSV string for download.
-
-    Args:
-        df: DataFrame to convert.
-
-    Returns:
-        CSV string.
-    """
+    """Convert DataFrame to CSV string for download."""
     return df.to_csv(index=False)
 
 
 def filter_by_language(df: pd.DataFrame, selected_languages: list[str]) -> pd.DataFrame:
-    """Filter DataFrame by programming languages.
-
-    Args:
-        df: DataFrame to filter.
-        selected_languages: List of languages to filter by.
-
-    Returns:
-        Filtered DataFrame.
-    """
+    """Filter DataFrame by programming languages."""
     if not selected_languages:
         return df
     mask = df["Languages"].apply(
@@ -232,9 +347,172 @@ def filter_by_language(df: pd.DataFrame, selected_languages: list[str]) -> pd.Da
     return df[mask]
 
 
+def render_job_status() -> None:
+    """Render progress strip while a job is running or paused mid-way."""
+    counts = job_counts()
+    total = max(counts["total"], 1)
+    fraction = min(counts["done"] / total, 1.0)
+    eta = estimate_eta_seconds()
+    eta_text = format_duration(eta) if eta is not None else "calculating…"
+    current = st.session_state.job_current
+
+    if st.session_state.job_running:
+        st.info(
+            f"**Processing** · {counts['done']} / {counts['total']} done · "
+            f"{counts['succeeded']} ok · {counts['failed']} failed · "
+            f"{counts['remaining']} remaining · ETA {eta_text}"
+            + (f" · current: `@{current}`" if current else "")
+        )
+        st.progress(fraction, text=f"Analyzing profiles… {counts['done']}/{counts['total']}")
+    elif st.session_state.job_paused and counts["remaining"] > 0:
+        st.warning(
+            f"**Paused** · {counts['done']} / {counts['total']} saved · "
+            f"{counts['failed']} failed · {counts['remaining']} still in queue. "
+            "Use **Resume** to continue or **Download CSV** for partial results."
+        )
+        st.progress(fraction, text=f"Paused at {counts['done']}/{counts['total']}")
+    elif st.session_state.analysis_done and counts["total"] > 0:
+        st.success(
+            f"**Completed** · {counts['done']} / {counts['total']} · "
+            f"{counts['succeeded']} ok · {counts['failed']} failed"
+        )
+
+
+def render_results(profiles: list[dict], *, partial: bool = False) -> None:
+    """Render filterable results table, CSV export, and error list.
+
+    Args:
+        profiles: Profile dicts accumulated so far.
+        partial: True when more work may still be pending (live/paused view).
+    """
+    if not profiles:
+        return
+
+    df = convert_to_dataframe(profiles)
+    error_profiles = df[df["Error"] != ""]
+    valid_profiles = df[df["Error"] == ""]
+
+    st.divider()
+    title = "Live results" if partial else "Filter & Sort Results"
+    st.subheader(title)
+
+    if partial:
+        st.caption("Results appear as each profile finishes. You can download a partial CSV anytime.")
+
+    # Always offer CSV of whatever we have so far
+    csv_all = convert_to_csv(df)
+    st.download_button(
+        label="Download partial CSV" if partial else "Download all results (CSV)",
+        data=csv_all,
+        file_name="github_profiles_partial.csv" if partial else "github_profiles.csv",
+        mime="text/csv",
+        key="download_all_csv",
+    )
+
+    if not valid_profiles.empty:
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            score_filter = st.slider(
+                "Minimum Score",
+                min_value=0,
+                max_value=100,
+                value=0,
+                help="Filter profiles by minimum score",
+                key="score_filter",
+            )
+        with col2:
+            all_languages: list[str] = []
+            for langs in valid_profiles["Languages"]:
+                if langs == "N/A":
+                    continue
+                all_languages.extend([lang.strip() for lang in langs.split(",") if lang.strip()])
+            unique_languages = sorted(set(all_languages))
+            selected_languages = st.multiselect(
+                "Filter by Language",
+                options=unique_languages,
+                default=[],
+                help="Filter profiles by programming languages",
+                key="language_filter",
+            )
+        with col3:
+            sort_column = st.selectbox(
+                "Sort by",
+                options=["Score", "Followers", "Total Stars", "Total Forks", "Public Repos"],
+                index=0,
+                key="sort_column",
+            )
+            sort_ascending = st.checkbox("Ascending", value=False, key="sort_asc")
+
+        filtered_profiles = valid_profiles[valid_profiles["Score"] >= score_filter]
+        if selected_languages:
+            filtered_profiles = filter_by_language(filtered_profiles, selected_languages)
+        filtered_profiles = filtered_profiles.sort_values(
+            by=sort_column, ascending=sort_ascending
+        )
+
+        st.markdown(
+            f"**Showing {len(filtered_profiles)} of {len(valid_profiles)} successful profiles**"
+            + (f" · {len(error_profiles)} with errors" if not error_profiles.empty else "")
+        )
+
+        st.dataframe(
+            filtered_profiles[
+                ["Username", "Name", "Score", "Followers", "Total Stars", "Languages", "Profile URL"]
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        csv = convert_to_csv(filtered_profiles)
+        st.download_button(
+            label="Download filtered CSV",
+            data=csv,
+            file_name="github_profiles_filtered.csv",
+            mime="text/csv",
+            type="primary",
+            key="download_filtered_csv",
+        )
+
+        with st.expander("View Top Repositories"):
+            for _, row in filtered_profiles.iterrows():
+                username = row["Username"]
+                profile = next((p for p in profiles if p.get("username") == username), None)
+                if profile and profile.get("top_repos"):
+                    st.markdown(f"**{username}**")
+                    for repo in profile["top_repos"][:3]:
+                        st.markdown(
+                            f"- [{repo['name']}]({repo['url']}) "
+                            f"⭐ {repo['stars']} 🍴 {repo['forks']} | {repo['language'] or 'N/A'}"
+                        )
+                    st.markdown("")
+    elif not error_profiles.empty:
+        st.info("No successful profiles yet — see errors below. Keep waiting or retry failed.")
+
+    if not error_profiles.empty:
+        st.divider()
+        st.subheader("Profiles with Errors")
+        st.warning(f"{len(error_profiles)} profile(s) could not be analyzed:")
+        for _, row in error_profiles.iterrows():
+            st.markdown(f"- **{row['Username']}**: {row['Error']}")
+
+
 def main() -> None:
     """Main application entry point."""
     init_session_state()
+    token = get_token_from_env_or_input()
+
+    # Advance the job before rendering controls so button state matches reality.
+    continue_after_render = False
+    if st.session_state.job_running and not st.session_state.job_paused:
+        # Show an immediate "in progress" cue while this profile is fetched.
+        with st.spinner(
+            f"Fetching @{st.session_state.job_queue[0]}…"
+            if st.session_state.job_queue
+            else "Processing…"
+        ):
+            process_job_batch(token)
+        if st.session_state.job_running and st.session_state.job_queue:
+            continue_after_render = True
 
     st.title("GitHub Profile Reviewer")
     st.markdown("Bulk analyze GitHub profiles to shortlist candidates for interviews")
@@ -245,18 +523,20 @@ def main() -> None:
             "GitHub Personal Access Token",
             key="github_token",
             type="password",
-            help="Get your token from GitHub Settings > Developer settings > Personal access tokens. Required scopes: read:user, public_repo",
+            help=(
+                "Get your token from GitHub Settings > Developer settings > "
+                "Personal access tokens. Required scopes: read:user, public_repo"
+            ),
         )
 
         st.divider()
         st.markdown("**Rate Limit Status**")
-        token = get_token_from_env_or_input()
         if token:
             client = GitHubAPIClient(token)
             status = client.get_rate_limit_status()
             st.metric("Remaining Requests", f"{status['remaining']}/{status['limit']}")
         else:
-            st.warning("Enter token for higher rate limits (60 -> 5000/hour)")
+            st.warning("Enter token for higher rate limits (60 → 5000/hour)")
 
         st.divider()
         st.markdown("""
@@ -266,6 +546,14 @@ def main() -> None:
         3. Generate new token (classic)
         4. Select scopes: `read:user`, `public_repo`
         5. Copy token and paste above
+        """)
+
+        st.divider()
+        st.markdown("""
+        **About processing**
+        - Profiles are fetched one-by-one and shown as they complete
+        - Partial results survive Stop / pause
+        - Use a token for large lists
         """)
 
     st.subheader("Input GitHub Usernames")
@@ -283,114 +571,92 @@ def main() -> None:
             "Accepts bare handles (torvalds), @handles (@torvalds), "
             "and GitHub profile URLs (https://github.com/torvalds)."
         ),
+        disabled=st.session_state.job_running,
     )
 
-    col1, col2 = st.columns([1, 4])
-    with col1:
-        analyze_button = st.button("Analyze Profiles", type="primary", use_container_width=True)
-    with col2:
-        if st.session_state.analysis_done:
-            if st.button("Clear Results", use_container_width=True):
-                st.session_state.profiles = []
-                st.session_state.analysis_done = False
-                st.rerun()
+    is_running = st.session_state.job_running
+    is_paused = st.session_state.job_paused and bool(st.session_state.job_queue)
+    has_results = bool(st.session_state.profiles)
+    failed_usernames = [
+        p["username"]
+        for p in st.session_state.profiles
+        if p.get("error") and p.get("username")
+    ]
+
+    cols = st.columns(5)
+    with cols[0]:
+        analyze_button = st.button(
+            "Analyze Profiles",
+            type="primary",
+            use_container_width=True,
+            disabled=is_running or not (usernames_input or "").strip(),
+        )
+    with cols[1]:
+        # on_click runs at the start of the *next* run, before process_job_batch
+        st.button(
+            "Stop",
+            use_container_width=True,
+            disabled=not is_running,
+            help="Pause after the current profile. Results so far are kept.",
+            on_click=stop_job,
+        )
+    with cols[2]:
+        st.button(
+            "Resume",
+            use_container_width=True,
+            disabled=not is_paused,
+            help="Continue the remaining queue.",
+            on_click=resume_job,
+        )
+    with cols[3]:
+        st.button(
+            "Retry failed",
+            use_container_width=True,
+            disabled=is_running or not failed_usernames,
+            help="Re-queue only profiles that failed.",
+            on_click=retry_failed_job,
+        )
+    with cols[4]:
+        st.button(
+            "Clear",
+            use_container_width=True,
+            disabled=is_running or (not has_results and not is_paused),
+            on_click=clear_job,
+        )
 
     if analyze_button and usernames_input:
         usernames = parse_usernames(usernames_input)
         if not usernames:
-            st.error("Please enter at least one valid username")
-            return
-
-        with st.spinner(f"Analyzing {len(usernames)} profiles..."):
-            st.session_state.profiles = analyze_profiles(usernames, token)
-            st.session_state.analysis_done = True
-
-    if st.session_state.analysis_done and st.session_state.profiles:
-        profiles = st.session_state.profiles
-        df = convert_to_dataframe(profiles)
-
-        error_profiles = df[df["Error"] != ""]
-        valid_profiles = df[df["Error"] == ""]
-
-        if not valid_profiles.empty:
-            st.divider()
-            st.subheader("Filter & Sort Results")
-
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                min_score = int(valid_profiles["Score"].min())
-                max_score = int(valid_profiles["Score"].max())
-                score_filter = st.slider(
-                    "Minimum Score",
-                    min_value=0,
-                    max_value=100,
-                    value=0,
-                    help="Filter profiles by minimum score",
+            st.error("Please enter at least one valid username or GitHub profile URL.")
+        else:
+            if not token and len(usernames) > 20:
+                st.warning(
+                    f"You entered **{len(usernames)}** profiles without a token "
+                    f"(~{len(usernames) * 2} API calls). Unauthenticated limit is "
+                    "60 requests/hour — add a token for large lists."
                 )
-            with col2:
-                all_languages = []
-                for langs in valid_profiles["Languages"]:
-                    all_languages.extend([l.strip() for l in langs.split(",") if l.strip()])
-                unique_languages = sorted(set(all_languages))
-                selected_languages = st.multiselect(
-                    "Filter by Language",
-                    options=unique_languages,
-                    default=[],
-                    help="Filter profiles by programming languages",
-                )
-            with col3:
-                sort_column = st.selectbox(
-                    "Sort by",
-                    options=["Score", "Followers", "Total Stars", "Total Forks", "Public Repos"],
-                    index=0,
-                )
-                sort_ascending = st.checkbox("Ascending", value=False)
+            start_job(usernames, replace_profiles=True)
+            st.rerun()
 
-            filtered_profiles = valid_profiles[valid_profiles["Score"] >= score_filter]
-            if selected_languages:
-                filtered_profiles = filter_by_language(filtered_profiles, selected_languages)
-            filtered_profiles = filtered_profiles.sort_values(
-                by=sort_column, ascending=sort_ascending
+    # Status + growing results (partial while running/paused with queue left)
+    show_results = (
+        st.session_state.profiles
+        or st.session_state.job_running
+        or st.session_state.job_paused
+        or st.session_state.analysis_done
+    )
+    if show_results:
+        render_job_status()
+        if st.session_state.profiles:
+            render_results(
+                st.session_state.profiles,
+                partial=bool(st.session_state.job_queue),
             )
 
-            st.markdown(f"**Showing {len(filtered_profiles)} of {len(valid_profiles)} profiles**")
-
-            st.dataframe(
-                filtered_profiles[
-                    ["Username", "Name", "Score", "Followers", "Total Stars", "Languages", "Profile URL"]
-                ],
-                use_container_width=True,
-                hide_index=True,
-            )
-
-            csv = convert_to_csv(filtered_profiles)
-            st.download_button(
-                label="Download CSV",
-                data=csv,
-                file_name="github_profiles.csv",
-                mime="text/csv",
-                type="primary",
-            )
-
-            with st.expander("View Top Repositories"):
-                for _, row in filtered_profiles.iterrows():
-                    username = row["Username"]
-                    profile = next((p for p in profiles if p.get("username") == username), None)
-                    if profile and profile.get("top_repos"):
-                        st.markdown(f"**{username}**")
-                        for repo in profile["top_repos"][:3]:
-                            st.markdown(
-                                f"- [{repo['name']}]({repo['url']}) "
-                                f"⭐ {repo['stars']} 🍴 {repo['forks']} | {repo['language'] or 'N/A'}"
-                            )
-                        st.markdown("")
-
-        if not error_profiles.empty:
-            st.divider()
-            st.subheader("Profiles with Errors")
-            st.warning(f"{len(error_profiles)} profiles could not be analyzed:")
-            for _, row in error_profiles.iterrows():
-                st.markdown(f"- **{row['Username']}**: {row['Error']}")
+    # Schedule next batch after the UI has painted this run's results.
+    if continue_after_render:
+        time.sleep(0.05)
+        st.rerun()
 
 
 if __name__ == "__main__":
