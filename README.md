@@ -93,8 +93,8 @@ Once the application is running:
     - with @: `@torvalds`
     - full URL: `https://github.com/torvalds`
     - short URL: `github.com/torvalds`
-2.  Click **Analyze Profiles**. Profiles are processed one-by-one; the table and progress update as each finishes.
-3.  Use **Stop** / **Resume** on large lists, **Retry failed** for errors only, and download a **partial CSV** anytime.
+2.  Click **Analyze Profiles**. Profiles are fetched in **parallel batches** (5 without a token, 10 with a token); the table and progress update after each batch.
+3.  Use **Stop** / **Resume** on large lists (Stop applies between batches), **Retry failed** for errors only, and download a **partial CSV** anytime.
 4.  Filter and sort results as needed. Missing fields show as `N/A`.
 
 ## Contributing

@@ -1,8 +1,10 @@
 """Streamlit application for GitHub Profile Reviewer."""
 
+import math
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 import pandas as pd
@@ -39,8 +41,11 @@ _GITHUB_NON_USER_PATHS = frozenset({
     "sponsors", "stars", "topics", "trending", "users", "watchings",
 })
 
-# Profiles processed between Streamlit reruns. 1 = most responsive stop/resume UX.
-_BATCH_SIZE = 1
+# Parallel batch sizes: UI refreshes after each batch (Stop applies between batches).
+_BATCH_SIZE_AUTH = 10
+_BATCH_SIZE_UNAUTH = 5
+_MAX_WORKERS_AUTH = 10
+_MAX_WORKERS_UNAUTH = 5
 
 
 def init_session_state() -> None:
@@ -52,12 +57,15 @@ def init_session_state() -> None:
         "job_running": False,
         "job_paused": False,
         "job_current": None,
-        "job_durations": [],  # seconds per completed profile (for ETA)
+        # list of (batch_wall_seconds, batch_size) for ETA under parallelism
+        "job_batch_durations": [],
         "analysis_done": False,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
+    # Drop legacy key from earlier progressive implementation
+    st.session_state.pop("job_durations", None)
 
 
 def get_token_from_env_or_input() -> str | None:
@@ -138,6 +146,17 @@ def _display_value(value: Any, default: str = "N/A") -> Any:
     return value
 
 
+def batch_config(token: str | None) -> tuple[int, int]:
+    """Return (batch_size, max_workers) based on auth.
+
+    Authenticated runs can fan out more; unauthenticated stays smaller so
+    the 60 req/hour limit is not burned in one wave.
+    """
+    if token:
+        return _BATCH_SIZE_AUTH, _MAX_WORKERS_AUTH
+    return _BATCH_SIZE_UNAUTH, _MAX_WORKERS_UNAUTH
+
+
 def start_job(usernames: list[str], *, replace_profiles: bool = True) -> None:
     """Start (or re-queue) a progressive analysis job.
 
@@ -148,7 +167,7 @@ def start_job(usernames: list[str], *, replace_profiles: bool = True) -> None:
     """
     if replace_profiles:
         st.session_state.profiles = []
-        st.session_state.job_durations = []
+        st.session_state.job_batch_durations = []
         st.session_state.job_total = len(usernames)
     else:
         # Append remaining work; total = already done + new queue
@@ -165,7 +184,7 @@ def stop_job() -> None:
     """Pause the job; keep completed profiles and remaining queue.
 
     Safe as a Streamlit ``on_click`` callback so pause applies before the
-    next profile is fetched on the following run.
+    next batch is fetched on the following run.
     """
     st.session_state.job_running = False
     st.session_state.job_paused = True
@@ -187,7 +206,7 @@ def clear_job() -> None:
     st.session_state.job_running = False
     st.session_state.job_paused = False
     st.session_state.job_current = None
-    st.session_state.job_durations = []
+    st.session_state.job_batch_durations = []
     st.session_state.analysis_done = False
     st.session_state.pop("job_error", None)
 
@@ -221,11 +240,30 @@ def fetch_one_profile(client: GitHubAPIClient, username: str) -> dict[str, Any]:
         return {"username": username, "error": str(e)}
 
 
-def process_job_batch(token: str | None) -> None:
-    """Process up to ``_BATCH_SIZE`` profiles from the queue, then return.
+def _fetch_profile_worker(token: str | None, username: str) -> dict[str, Any]:
+    """Thread worker: own client/session so requests stay thread-safe."""
+    client = GitHubAPIClient(token)
+    return fetch_one_profile(client, username)
 
-    Streamlit reruns the script after each batch so the UI can show live
-    results and respond to Stop. Partial results stay in session_state.
+
+def _format_batch_label(usernames: list[str]) -> str:
+    """Short label for the batch currently in flight."""
+    if not usernames:
+        return ""
+    if len(usernames) == 1:
+        return f"@{usernames[0]}"
+    preview = ", ".join(f"@{u}" for u in usernames[:3])
+    if len(usernames) > 3:
+        preview += f", +{len(usernames) - 3} more"
+    return f"{len(usernames)} in parallel ({preview})"
+
+
+def process_job_batch(token: str | None) -> None:
+    """Fetch one parallel batch from the queue, then return.
+
+    Up to 5 (no token) or 10 (token) profiles are requested concurrently.
+    Streamlit reruns after each batch so the UI updates and Stop can apply
+    between batches. Partial results stay in session_state.
     """
     if not st.session_state.job_running or st.session_state.job_paused:
         return
@@ -235,18 +273,35 @@ def process_job_batch(token: str | None) -> None:
         st.session_state.analysis_done = True
         return
 
-    client = GitHubAPIClient(token)
-    batch = st.session_state.job_queue[:_BATCH_SIZE]
-    st.session_state.job_queue = st.session_state.job_queue[_BATCH_SIZE:]
+    batch_size, max_workers = batch_config(token)
+    batch: list[str] = st.session_state.job_queue[:batch_size]
+    st.session_state.job_queue = st.session_state.job_queue[batch_size:]
+    st.session_state.job_current = _format_batch_label(batch)
 
-    for username in batch:
-        st.session_state.job_current = username
-        started = time.perf_counter()
-        profile = fetch_one_profile(client, username)
-        elapsed = time.perf_counter() - started
-        st.session_state.job_durations.append(elapsed)
-        st.session_state.profiles = [*st.session_state.profiles, profile]
+    started = time.perf_counter()
+    results_by_user: dict[str, dict[str, Any]] = {}
+    workers = min(len(batch), max_workers)
 
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        future_map = {
+            executor.submit(_fetch_profile_worker, token, username): username
+            for username in batch
+        }
+        for future in as_completed(future_map):
+            username = future_map[future]
+            try:
+                results_by_user[username] = future.result()
+            except Exception as e:  # noqa: BLE001
+                results_by_user[username] = {"username": username, "error": str(e)}
+
+    # Preserve input order within the batch
+    ordered = [results_by_user[u] for u in batch]
+    elapsed = time.perf_counter() - started
+    st.session_state.job_batch_durations = [
+        *st.session_state.job_batch_durations,
+        (elapsed, len(batch)),
+    ]
+    st.session_state.profiles = [*st.session_state.profiles, *ordered]
     st.session_state.job_current = None
 
     if not st.session_state.job_queue:
@@ -273,13 +328,15 @@ def job_counts() -> dict[str, int]:
 
 
 def estimate_eta_seconds() -> float | None:
-    """Estimate remaining seconds from average per-profile duration."""
-    durations: list[float] = st.session_state.job_durations
+    """Estimate remaining seconds from average parallel-batch wall time."""
+    batch_times: list[tuple[float, int]] = st.session_state.job_batch_durations
     remaining = len(st.session_state.job_queue)
-    if not durations or remaining <= 0:
+    if not batch_times or remaining <= 0:
         return None
-    avg = sum(durations) / len(durations)
-    return avg * remaining
+    avg_wall = sum(wall for wall, _ in batch_times) / len(batch_times)
+    avg_size = sum(size for _, size in batch_times) / len(batch_times)
+    remaining_batches = math.ceil(remaining / max(avg_size, 1))
+    return avg_wall * remaining_batches
 
 
 def format_duration(seconds: float) -> str:
@@ -358,10 +415,10 @@ def render_job_status() -> None:
 
     if st.session_state.job_running:
         st.info(
-            f"**Processing** · {counts['done']} / {counts['total']} done · "
+            f"**Processing** (parallel batches) · {counts['done']} / {counts['total']} done · "
             f"{counts['succeeded']} ok · {counts['failed']} failed · "
             f"{counts['remaining']} remaining · ETA {eta_text}"
-            + (f" · current: `@{current}`" if current else "")
+            + (f" · batch: {current}" if current else "")
         )
         st.progress(fraction, text=f"Analyzing profiles… {counts['done']}/{counts['total']}")
     elif st.session_state.job_paused and counts["remaining"] > 0:
@@ -397,7 +454,10 @@ def render_results(profiles: list[dict], *, partial: bool = False) -> None:
     st.subheader(title)
 
     if partial:
-        st.caption("Results appear as each profile finishes. You can download a partial CSV anytime.")
+        st.caption(
+            "Results appear after each parallel batch (5 without a token, 10 with). "
+            "You can download a partial CSV anytime."
+        )
 
     # Always offer CSV of whatever we have so far
     csv_all = convert_to_csv(df)
@@ -504,12 +564,15 @@ def main() -> None:
     # Advance the job before rendering controls so button state matches reality.
     continue_after_render = False
     if st.session_state.job_running and not st.session_state.job_paused:
-        # Show an immediate "in progress" cue while this profile is fetched.
-        with st.spinner(
-            f"Fetching @{st.session_state.job_queue[0]}…"
-            if st.session_state.job_queue
+        batch_size, _ = batch_config(token)
+        pending = st.session_state.job_queue
+        n = min(len(pending), batch_size) if pending else 0
+        spinner_label = (
+            f"Fetching {n} profile{'s' if n != 1 else ''} in parallel…"
+            if n
             else "Processing…"
-        ):
+        )
+        with st.spinner(spinner_label):
             process_job_batch(token)
         if st.session_state.job_running and st.session_state.job_queue:
             continue_after_render = True
@@ -551,9 +614,10 @@ def main() -> None:
         st.divider()
         st.markdown("""
         **About processing**
-        - Profiles are fetched one-by-one and shown as they complete
+        - Profiles are fetched in **parallel batches** (5 without token, 10 with)
+        - UI refreshes after each batch; Stop applies between batches
         - Partial results survive Stop / pause
-        - Use a token for large lists
+        - Use a token for large lists (higher rate limits + larger batches)
         """)
 
     st.subheader("Input GitHub Usernames")
@@ -597,7 +661,7 @@ def main() -> None:
             "Stop",
             use_container_width=True,
             disabled=not is_running,
-            help="Pause after the current profile. Results so far are kept.",
+            help="Pause after the current parallel batch finishes. Results so far are kept.",
             on_click=stop_job,
         )
     with cols[2]:
