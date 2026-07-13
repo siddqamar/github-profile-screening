@@ -1,5 +1,6 @@
 """Streamlit application for GitHub Profile Reviewer."""
 
+import re
 import time
 from io import StringIO
 from typing import Any
@@ -20,6 +21,24 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+# GitHub username rules: 1–39 chars, alphanumeric or hyphens, no leading/trailing hyphen
+_GITHUB_USERNAME_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38}$")
+
+# Matches github.com profile URLs (with or without protocol / www)
+_GITHUB_URL_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?github\.com/([a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38})",
+    re.IGNORECASE,
+)
+
+# Reserved first path segments that are not user profiles
+_GITHUB_NON_USER_PATHS = frozenset({
+    "about", "account", "blog", "collections", "contact", "customer-stories",
+    "enterprise", "events", "explore", "features", "gist", "issues", "join",
+    "login", "logout", "marketplace", "new", "notifications", "organizations",
+    "orgs", "pricing", "pulls", "search", "security", "settings", "site",
+    "sponsors", "stars", "topics", "trending", "users", "watchings",
+})
+
 
 def init_session_state() -> None:
     """Initialize Streamlit session state variables."""
@@ -38,22 +57,79 @@ def get_token_from_env_or_input() -> str | None:
     return input_token if input_token else env_token
 
 
+def extract_username(raw: str) -> str | None:
+    """Extract a GitHub username from free-form input.
+
+    Accepts:
+      - bare handles: torvalds
+      - @handles: @torvalds
+      - full or partial profile URLs:
+          https://github.com/torvalds
+          http://github.com/torvalds/
+          github.com/torvalds
+          www.github.com/torvalds/repo
+          https://github.com/torvalds?tab=repositories
+
+    Returns:
+        Cleaned username, or None if nothing usable could be extracted.
+    """
+    value = raw.strip()
+    if not value:
+        return None
+
+    # URL form: extract the first path segment after github.com
+    url_match = _GITHUB_URL_RE.search(value)
+    if url_match:
+        candidate = url_match.group(1)
+        if candidate.lower() in _GITHUB_NON_USER_PATHS:
+            return None
+        return candidate
+
+    # Strip wrapping punctuation that often appears when pasting from chats
+    value = value.strip("<>\"'()[]{}.,;")
+
+    # @handle
+    if value.startswith("@"):
+        value = value[1:]
+
+    # Drop trailing path/query junk if someone pasted a partial URL-ish string
+    value = value.split("/")[0].split("?")[0].split("#")[0].strip()
+
+    if not value or not _GITHUB_USERNAME_RE.match(value):
+        return None
+
+    return value
+
+
 def parse_usernames(input_text: str) -> list[str]:
     """Parse usernames from input text.
+
+    Accepts handles with or without @, and GitHub profile URLs.
+    Entries that cannot be parsed are skipped.
 
     Args:
         input_text: Text containing usernames (one per line or comma-separated).
 
     Returns:
-        List of cleaned usernames.
+        List of cleaned usernames (deduplicated, order preserved).
     """
-    usernames = []
+    usernames: list[str] = []
     for line in input_text.replace(",", "\n").split("\n"):
-        username = line.strip()
+        username = extract_username(line)
         if username:
-            username = username.lstrip("@")
             usernames.append(username)
     return list(dict.fromkeys(usernames))
+
+
+def _display_value(value: Any, default: str = "N/A") -> Any:
+    """Return value if meaningful, otherwise a placeholder like N/A."""
+    if value is None:
+        return default
+    if isinstance(value, str) and not value.strip():
+        return default
+    if isinstance(value, (list, tuple, set, dict)) and not value:
+        return default
+    return value
 
 
 def analyze_profiles(usernames: list[str], token: str | None) -> list[dict[str, Any]]:
@@ -91,6 +167,9 @@ def analyze_profiles(usernames: list[str], token: str | None) -> list[dict[str, 
 def convert_to_dataframe(profiles: list[dict]) -> pd.DataFrame:
     """Convert profile data to a pandas DataFrame for display.
 
+    Missing text fields are shown as "N/A". Numeric fields keep 0 when empty
+    so sorting/filtering still work.
+
     Args:
         profiles: List of profile data dictionaries.
 
@@ -100,22 +179,24 @@ def convert_to_dataframe(profiles: list[dict]) -> pd.DataFrame:
     rows = []
     for profile in profiles:
         bio = profile.get("bio") or ""
+        bio_display = (bio[:100] + "...") if len(bio) > 100 else bio
         languages = profile.get("languages") or []
+        languages_str = ", ".join(languages[:5]) if languages else ""
         row = {
-            "Username": profile.get("username") or "",
-            "Name": profile.get("name") or "",
-            "Bio": bio[:100] + "..." if len(bio) > 100 else bio,
-            "Company": profile.get("company") or "",
-            "Location": profile.get("location") or "",
+            "Username": _display_value(profile.get("username")),
+            "Name": _display_value(profile.get("name")),
+            "Bio": _display_value(bio_display),
+            "Company": _display_value(profile.get("company")),
+            "Location": _display_value(profile.get("location")),
             "Public Repos": profile.get("public_repos") or 0,
             "Followers": profile.get("followers") or 0,
             "Total Stars": profile.get("total_stars") or 0,
             "Total Forks": profile.get("total_forks") or 0,
             "Score": profile.get("score") or 0,
-            "Languages": ", ".join(languages[:5]),
+            "Languages": _display_value(languages_str),
             "Has Repos": profile.get("has_repos") or False,
             "Error": profile.get("error") or "",
-            "Profile URL": profile.get("profile_url") or "",
+            "Profile URL": _display_value(profile.get("profile_url")),
         }
         rows.append(row)
     return pd.DataFrame(rows)
@@ -189,10 +270,19 @@ def main() -> None:
 
     st.subheader("Input GitHub Usernames")
     usernames_input = st.text_area(
-        "Enter usernames (one per line or comma-separated)",
+        "Enter handles or profile URLs (one per line or comma-separated)",
         height=150,
-        placeholder="torvalds\nmicrosoft\ngoogle\n@facebook",
+        placeholder=(
+            "torvalds\n"
+            "@microsoft\n"
+            "https://github.com/google\n"
+            "github.com/facebook"
+        ),
         key="usernames_input",
+        help=(
+            "Accepts bare handles (torvalds), @handles (@torvalds), "
+            "and GitHub profile URLs (https://github.com/torvalds)."
+        ),
     )
 
     col1, col2 = st.columns([1, 4])

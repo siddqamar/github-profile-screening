@@ -87,9 +87,14 @@ Follow these steps to get the GitHub Profile Reviewer up and running on your loc
 
 Once the application is running:
 
-1.  Enter the GitHub usernames you want to analyze (one per line or comma-separated).
+1.  Enter GitHub handles or profile URLs you want to analyze (one per line or comma-separated).
+    Supported formats:
+    - bare handle: `torvalds`
+    - with @: `@torvalds`
+    - full URL: `https://github.com/torvalds`
+    - short URL: `github.com/torvalds`
 2.  Click "Analyze Profiles".
-3.  Filter and sort the results as needed.
+3.  Filter and sort the results as needed. Missing fields show as `N/A`.
 4.  Download the results as a CSV file for further analysis.
 
 ## Contributing
