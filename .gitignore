@@ -13,8 +13,9 @@ htmlcov/
 
 # Ignore all markdown files
 *.md
-# But do not ignore README.md
+# Keep project docs that should ship with the repo
 !README.md
+!CONTRIBUTING.md
 
 # Ignore the git review folder
 Git review/
