@@ -1,7 +1,8 @@
 """GitHub API client module for profile and repository data fetching."""
 
 import time
-from typing import Any, Union
+from typing import Any
+
 import requests
 
 
@@ -19,10 +20,9 @@ class GitHubAPIClient:
         """
         self.token = token
         self.session = requests.Session()
-        self.session.headers.update({
-            "Accept": "application/vnd.github.v3+json",
-            "User-Agent": "GitHub-Profile-Reviewer"
-        })
+        self.session.headers.update(
+            {"Accept": "application/vnd.github.v3+json", "User-Agent": "GitHub-Profile-Reviewer"}
+        )
         if token:
             self.session.headers["Authorization"] = f"token {token}"
 
@@ -81,7 +81,9 @@ class GitHubAPIClient:
         """
         return self._make_request(f"/users/{username}")
 
-    def get_user_repos(self, username: str, per_page: int = 100, sort: str = "updated") -> list[dict]:
+    def get_user_repos(
+        self, username: str, per_page: int = 100, sort: str = "updated"
+    ) -> list[dict]:
         """Fetch repositories for a GitHub user.
 
         Args:
@@ -117,7 +119,7 @@ class GitHubAPIClient:
             return {
                 "remaining": data["resources"]["core"]["remaining"],
                 "limit": data["resources"]["core"]["limit"],
-                "reset": data["resources"]["core"]["reset"]
+                "reset": data["resources"]["core"]["reset"],
             }
         return {"remaining": 0, "limit": 0, "reset": 0}
 
@@ -157,14 +159,16 @@ def fetch_user_profile(client: GitHubAPIClient, username: str) -> dict[str, Any]
     if repos:
         result.update(analyze_repos(repos))
     else:
-        result.update({
-            "total_stars": 0,
-            "total_forks": 0,
-            "repo_count": 0,
-            "languages": [],
-            "top_repos": [],
-            "has_repos": False
-        })
+        result.update(
+            {
+                "total_stars": 0,
+                "total_forks": 0,
+                "repo_count": 0,
+                "languages": [],
+                "top_repos": [],
+                "has_repos": False,
+            }
+        )
 
     return result
 
@@ -188,23 +192,23 @@ def analyze_repos(repos: list[dict]) -> dict[str, Any]:
             languages[lang] = languages.get(lang, 0) + 1
 
     sorted_repos = sorted(
-        repos,
-        key=lambda r: (r.get("stargazers_count", 0), r.get("forks_count", 0)),
-        reverse=True
+        repos, key=lambda r: (r.get("stargazers_count", 0), r.get("forks_count", 0)), reverse=True
     )
 
     top_repos = []
     for repo in sorted_repos[:5]:
-        top_repos.append({
-            "name": repo.get("name", ""),
-            "description": repo.get("description", ""),
-            "stars": repo.get("stargazers_count", 0),
-            "forks": repo.get("forks_count", 0),
-            "language": repo.get("language", ""),
-            "url": repo.get("html_url", ""),
-            "topics": repo.get("topics", []),
-            "updated_at": repo.get("updated_at", "")
-        })
+        top_repos.append(
+            {
+                "name": repo.get("name", ""),
+                "description": repo.get("description", ""),
+                "stars": repo.get("stargazers_count", 0),
+                "forks": repo.get("forks_count", 0),
+                "language": repo.get("language", ""),
+                "url": repo.get("html_url", ""),
+                "topics": repo.get("topics", []),
+                "updated_at": repo.get("updated_at", ""),
+            }
+        )
 
     return {
         "total_stars": total_stars,
@@ -213,7 +217,7 @@ def analyze_repos(repos: list[dict]) -> dict[str, Any]:
         "languages": list(languages.keys()),
         "language_counts": languages,
         "top_repos": top_repos,
-        "has_repos": True
+        "has_repos": True,
     }
 
 
