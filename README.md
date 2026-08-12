@@ -51,6 +51,20 @@ Applicant Tracking Systems exist for resumes. This project is an open-source tak
 - **Filter & sort** — by language, min score, followers, stars, forks, repos
 - **CSV export** — full or partial results; missing fields show as `N/A`
 
+## Automation CLI
+
+The repository also contains an independent TypeScript package in [`cli/`](cli/README.md) for agents, CI jobs, and shell automation.
+It emits JSON by default and supports JSON Lines, CSV, and human-readable table output without requiring Python or Streamlit.
+
+```bash
+cd cli
+npm install
+npm run build
+node dist/cli.js screen torvalds --format json
+```
+
+The npm package is named `github-profile-screening`, and its installed executable is `gh-profile-screen`.
+
 ## Quick Start
 
 1. **Clone**
